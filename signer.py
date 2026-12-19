@@ -1,102 +1,178 @@
-"""Request signing per docs.arcus.xyz > Authentication."""
+"""Arcus Ed25519 request signer (100% byte-for-byte parity with arcus_mm_cpp)."""
 from __future__ import annotations
 
+import json
+import math
 import time
-from decimal import Decimal
-from cryptography.hazmat.primitives.asymmetric import ed25519
+from typing import Optional
 
-from market import Market
-from utils import canonical, fmt, to_int
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from config import MarketMeta
 
 
-class Signer:
-    OP_PLACE, OP_CANCEL, OP_MODIFY = 1, 2, 3
-    SIDE = {"BUY": 0, "SELL": 1}
-    # Per Arcus documentation (docs.arcus.xyz/guides/websocket-trading):
-    # TIF mapping: GTT=0, FOK=1, IOC=2, ALO=3
-    TIF_GTT, TIF_FOK, TIF_IOC, TIF_ALO = 0, 1, 2, 3
-    TIF_GTC = TIF_GTT
+def fmt_dec(val: float, max_dp: int = 8) -> str:
+    if abs(val) < 1e-12:
+        return "0"
+    s = f"{val:.{max_dp}f}"
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s or "0"
 
-    def __init__(self, key_hex: str, address: str, account_index: int):
-        self.priv = ed25519.Ed25519PrivateKey.from_private_bytes(bytes.fromhex(key_hex))
-        from cryptography.hazmat.primitives import serialization
-        pub = self.priv.public_key()
-        if hasattr(pub, 'public_bytes_raw'):
-            self.api_key = pub.public_bytes_raw().hex()
-        else:
-            self.api_key = pub.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+
+def to_int_ticks(val: float, unit: float) -> int:
+    return int(round(val / unit))
+
+
+def q_down(val: float, unit: float) -> float:
+    return math.floor(val / unit + 1e-9) * unit
+
+
+def q_up(val: float, unit: float) -> float:
+    return math.ceil(val / unit - 1e-9) * unit
+
+
+class Ed25519Signer:
+    OP_PLACE = 1
+    OP_CANCEL = 2
+    OP_MODIFY = 3
+    TIF_CODES = {"GTT": 0, "GTC": 0, "FOK": 1, "IOC": 2, "ALO": 3}
+
+    def __init__(self, key_hex: str, address: str, account_index: int = 0) -> None:
+        raw = bytes.fromhex(key_hex)
+        if len(raw) != 32:
+            raise ValueError("Ed25519 signing key must be 32 bytes (64 hex chars)")
+        self._priv = Ed25519PrivateKey.from_private_bytes(raw)
+        pub = self._priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.api_key = pub.hex()
         self.address = address
         self.addr_lc = address.lower()
         self.ai = account_index
         self._last_ts = 0
 
     def next_ts(self) -> int:
-        self._last_ts = max(time.time_ns(), self._last_ts + 1)
+        now_ns = time.time_ns()
+        self._last_ts = max(now_ns, self._last_ts + 1)
         return self._last_ts
 
-    def _typed(self, op: int, ts: int, market_id: int, **fields) -> str:
-        d = {"ad": self.addr_lc, "ai": self.ai, "ct": ts, "m": market_id, "op": op, "v": 1}
-        d.update(fields)
-        return canonical(d)
+    def sign_hex(self, message: str) -> str:
+        return self._priv.sign(message.encode("utf-8")).hex()
 
-    def _envelope(self, req_type: str, body: dict, message: str, ts: int) -> dict:
-        return {"type": req_type, "payload": body, "apiKey": self.api_key,
-                "timestamp": str(ts), "signature": self.priv.sign(message.encode()).hex()}
+    def _envelope(self, req_type: str, payload: dict, message: str, ts: int) -> dict:
+        return {
+            "type": req_type,
+            "payload": payload,
+            "apiKey": self.api_key,
+            "timestamp": str(ts),
+            "signature": self.sign_hex(message),
+        }
 
-    def place(self, m: Market, side: str, px: Decimal, qty: Decimal, good_til_us: int,
-              time_in_force: str = "ALO", reduce_only: bool = False) -> dict:
-        ts = self.next_ts()
-        if time_in_force == "IOC":
-            tif_code = self.TIF_IOC
-        elif time_in_force == "FOK":
-            tif_code = self.TIF_FOK
-        elif time_in_force in ("GTT", "GTC"):
-            tif_code = self.TIF_GTT
-        else:
-            tif_code = self.TIF_ALO
-
+    def build_place(
+        self,
+        meta: MarketMeta,
+        side: str,
+        px: float,
+        qty: float,
+        good_til_us: int,
+        tif: str = "ALO",
+        reduce_only: bool = False,
+        ts_override: Optional[int] = None,
+    ) -> dict:
+        ts = ts_override if ts_override else self.next_ts()
+        tif_code = self.TIF_CODES.get(tif, 3)
+        side_code = 0 if side == "BUY" else 1
         r_val = 1 if reduce_only else 0
-        order_type = "LIMIT"
-        tick = m.tick_for(px) if hasattr(m, "tick_for") else m.tick
         g_val = good_til_us * 1000
-        gtt_body = str(good_til_us)
-        msg = self._typed(self.OP_PLACE, ts, m.market_id, g=g_val,
-                          p=to_int(px, tick), q=to_int(qty, m.step), r=r_val,
-                          s=self.SIDE[side], t=tif_code)
-        body = {"address": self.address, "accountIndex": self.ai, "marketId": m.market_id,
-                "orderSide": side, "orderType": order_type, "timeInForce": time_in_force,
-                "goodTilTime": gtt_body, "quantity": fmt(qty), "price": fmt(px),
-                "reduceOnly": bool(reduce_only), "timestamp": ts}
-        return self._envelope("placeOrder", body, msg, ts)
+        p_int = to_int_ticks(px, meta.tick)
+        q_int = to_int_ticks(qty, meta.step)
 
-    def cancel(self, m: Market, order_id: str) -> dict:
-        ts = self.next_ts()
-        msg = self._typed(self.OP_CANCEL, ts, m.market_id, id=order_id)
-        body = {"address": self.address, "accountIndex": self.ai, "marketId": m.market_id,
-                "kind": "orderId", "orderId": order_id, "timestamp": ts}
-        return self._envelope("cancelOrder", body, msg, ts)
+        msg = (
+            f'{{"ad":"{self.addr_lc}","ai":{self.ai},"ct":{ts},"g":{g_val},'
+            f'"m":{meta.market_id},"op":{self.OP_PLACE},"p":{p_int},"q":{q_int},'
+            f'"r":{r_val},"s":{side_code},"t":{tif_code},"v":1}}'
+        )
+        payload = {
+            "address": self.address,
+            "accountIndex": self.ai,
+            "marketId": meta.market_id,
+            "orderSide": side,
+            "orderType": "LIMIT",
+            "timeInForce": tif,
+            "goodTilTime": str(good_til_us),
+            "quantity": fmt_dec(qty),
+            "price": fmt_dec(px),
+            "reduceOnly": reduce_only,
+            "timestamp": ts,
+        }
+        return self._envelope("placeOrder", payload, msg, ts)
 
-    def modify(self, m: Market, order_id: str, side: str, px: Decimal, qty: Decimal,
-               good_til_us: int, reduce_only: bool = False) -> dict:
-        ts = self.next_ts()
+    def build_modify(
+        self,
+        meta: MarketMeta,
+        order_id: str,
+        side: str,
+        px: float,
+        qty: float,
+        good_til_us: int,
+        reduce_only: bool = False,
+        ts_override: Optional[int] = None,
+    ) -> dict:
+        ts = ts_override if ts_override else self.next_ts()
+        side_code = 0 if side == "BUY" else 1
         r_val = 1 if reduce_only else 0
-        tick = m.tick_for(px) if hasattr(m, "tick_for") else m.tick
-        msg = self._typed(self.OP_MODIFY, ts, m.market_id, g=good_til_us * 1000, id=order_id,
-                          p=to_int(px, tick), q=to_int(qty, m.step), r=r_val,
-                          s=self.SIDE[side], t=self.TIF_ALO)
-        body = {"address": self.address, "accountIndex": self.ai, "marketId": m.market_id,
-                "orderId": order_id, "side": side, "quantity": fmt(qty), "price": fmt(px),
-                "timeInForce": "ALO", "reduceOnly": bool(reduce_only), "goodTilTime": str(good_til_us)}
-        return self._envelope("modifyOrder", body, msg, ts)
+        g_val = good_til_us * 1000
+        p_int = to_int_ticks(px, meta.tick)
+        q_int = to_int_ticks(qty, meta.step)
 
-    def schedule_cancel(self, m: Market, deadline_us: "int | None") -> dict:
-        """Dead man's switch. deadline_us = absolute epoch microseconds (5s-5min ahead) to arm/refresh;
-        None disarms. Scoped to one market so other bots on the account are unaffected."""
-        body = {"address": self.address, "accountIndex": self.ai, "marketId": m.market_id}
-        if deadline_us is not None:
-            body["time"] = int(deadline_us)
-        return self.legacy("scheduleCancel", body)
+        msg = (
+            f'{{"ad":"{self.addr_lc}","ai":{self.ai},"ct":{ts},"g":{g_val},'
+            f'"id":"{order_id}","m":{meta.market_id},"op":{self.OP_MODIFY},'
+            f'"p":{p_int},"q":{q_int},"r":{r_val},"s":{side_code},"t":3,"v":1}}'
+        )
+        payload = {
+            "address": self.address,
+            "accountIndex": self.ai,
+            "marketId": meta.market_id,
+            "orderId": order_id,
+            "side": side,
+            "quantity": fmt_dec(qty),
+            "price": fmt_dec(px),
+            "timeInForce": "ALO",
+            "reduceOnly": reduce_only,
+            "goodTilTime": str(good_til_us),
+        }
+        return self._envelope("modifyOrder", payload, msg, ts)
 
-    def legacy(self, action: str, body: dict) -> dict:
-        ts = self.next_ts()
-        return self._envelope(action, body, f"{ts}{action}{canonical(body)}", ts)
+    def build_cancel(
+        self, meta: MarketMeta, order_id: str, ts_override: Optional[int] = None
+    ) -> dict:
+        ts = ts_override if ts_override else self.next_ts()
+        msg = (
+            f'{{"ad":"{self.addr_lc}","ai":{self.ai},"ct":{ts},'
+            f'"id":"{order_id}","m":{meta.market_id},"op":{self.OP_CANCEL},"v":1}}'
+        )
+        payload = {
+            "address": self.address,
+            "accountIndex": self.ai,
+            "marketId": meta.market_id,
+            "kind": "orderId",
+            "orderId": order_id,
+            "timestamp": ts,
+        }
+        return self._envelope("cancelOrder", payload, msg, ts)
+
+    def build_schedule_cancel(
+        self, meta: MarketMeta, deadline_us: int, ts_override: Optional[int] = None
+    ) -> dict:
+        ts = ts_override if ts_override else self.next_ts()
+        payload = {
+            "accountIndex": self.ai,
+            "address": self.address,
+            "marketId": meta.market_id,
+        }
+        if deadline_us > 0:
+            payload["time"] = deadline_us
+        canon = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+        msg = f"{ts}scheduleCancel{canon}"
+        return self._envelope("scheduleCancel", payload, msg, ts)
